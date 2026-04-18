@@ -41,7 +41,7 @@ import panda_gym  # noqa: F401
 
 # ─── constants ────────────────────────────────────────────────
 IMG_H, IMG_W   = 480, 640
-MAX_STEPS      = 50
+MAX_STEPS      = 400  # High-resolution trajectory for ACT training
 
 
 def resize(frame: np.ndarray) -> np.ndarray:
@@ -83,14 +83,14 @@ class ScriptedController:
     Goal = desired_goal (3,)
     """
     # tunable gains
-    K_XY    = 1.0          # gain for xy movement
-    K_Z     = 0.8          # gain for z movement
+    K_XY    = 0.4          # Reduced for more granular data collection
+    K_Z     = 0.4          # Reduced for more granular data collection
     CLOSE   = -1.0         # gripper close command
     OPEN    = 1.0          # gripper open command
     XY_TOL  = 0.020        # m
     Z_TOL   = 0.012        # m
-    GRASP_N = 6            # steps to close gripper
-    REL_N   = 5            # steps to open gripper
+    GRASP_N = 10           # Increased steps to close gripper
+    REL_N   = 10           # Increased steps to open gripper
 
     def __init__(self):
         self._phase = 0
@@ -112,9 +112,9 @@ class ScriptedController:
             """Proportional displacement toward target t."""
             kxy = kxy or self.K_XY
             kz  = kz  or self.K_Z
-            dx = np.clip((t[0]-ee[0]) * kxy * 20, -1, 1)
-            dy = np.clip((t[1]-ee[1]) * kxy * 20, -1, 1)
-            dz = np.clip((t[2]-ee[2]) * kz  * 20, -1, 1)
+            dx = np.clip((t[0]-ee[0]) * kxy * 4, -1, 1)
+            dy = np.clip((t[1]-ee[1]) * kxy * 4, -1, 1)
+            dz = np.clip((t[2]-ee[2]) * kz  * 4, -1, 1)
             return np.array([dx, dy, dz], np.float32)
 
         def xy_err(p): return np.sqrt((ee[0]-p[0])**2 + (ee[1]-p[1])**2)
@@ -182,40 +182,81 @@ class ScriptedController:
         return np.clip(a, -1.0, 1.0)
 
 
+def get_dual_frames(env):
+    """
+    Returns a dictionary of frames from two distinct viewpoints.
+    - 'top': Focused action view (Tilted-Top)
+    - 'front': Global context view (Zoomed-Isometric)
+    """
+    import pybullet as p
+    sim = env.unwrapped.sim
+    client = sim.physics_client
+    frames = {}
+    
+    # --- Camera 1: Top-Tilted (Action Focus) ---
+    c1_target, c1_dist, c1_yaw, c1_pitch, c1_fov = [0.28, 0.0, 0.0], 1.0, 90, -60, 55
+    v1 = client.computeViewMatrixFromYawPitchRoll(c1_target, c1_dist, c1_yaw, c1_pitch, 0, 2)
+    p1 = client.computeProjectionMatrixFOV(c1_fov, float(IMG_W)/IMG_H, 0.1, 10.0)
+    (_, _, px1, _, _) = client.getCameraImage(IMG_W, IMG_H, v1, p1, renderer=p.ER_TINY_RENDERER)
+    frames['top'] = np.reshape(px1, (IMG_H, IMG_W, 4))[:, :, :3].astype(np.uint8)
+    
+    # --- Camera 2: Global-Isometric (Robot/Table Focus) ---
+    c2_target, c2_dist, c2_yaw, c2_pitch, c2_fov = [0.22, 0.0, 0.1], 1.5, 135, -40, 45
+    v2 = client.computeViewMatrixFromYawPitchRoll(c2_target, c2_dist, c2_yaw, c2_pitch, 0, 2)
+    p2 = client.computeProjectionMatrixFOV(c2_fov, float(IMG_W)/IMG_H, 0.1, 10.0)
+    (_, _, px2, _, _) = client.getCameraImage(IMG_W, IMG_H, v2, p2, renderer=p.ER_TINY_RENDERER)
+    frames['front'] = np.reshape(px2, (IMG_H, IMG_W, 4))[:, :, :3].astype(np.uint8)
+    
+    return frames
+
+
 # ─── episode runner ───────────────────────────────────────────
 def run_episode(env, ctrl, seed=None, render=False):
     obs, _ = env.reset(seed=seed)
     ctrl.reset()
-    imgs, qposs, qvels, acts, info = [], [], [], [], {}
+    # Store images as a dict of lists
+    imgs = {'top': [], 'front': []}
+    qposs, qvels, acts, info = [], [], [], {}
     for _ in range(MAX_STEPS):
-        frame        = resize(env.render())
+        frames = get_dual_frames(env)
+        imgs['top'].append(frames['top'])
+        imgs['front'].append(frames['front'])
+        
         qpos, qvel   = get_robot_state(env)
         action       = ctrl.act(obs)
         
-        ee_displacement = np.linalg.norm(action[:3])
-        is_gripper_cmd = abs(action[3]) > 0.5
-        
         if render:
-            cv2.imshow("Data Collection Expert (Press Q to quit)", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
-            if cv2.waitKey(50) & 0xFF == ord('q'):
+            # Show the 'top' frame in the window
+            cv2.imshow("Data Collection Expert (Press Q to quit)", cv2.cvtColor(frames['top'], cv2.COLOR_RGB2BGR))
+            if cv2.waitKey(20) & 0xFF == ord('q'):
                 break
 
         obs_new, _r, term, trunc, info = env.step(action)
+        qpos_next, _ = get_robot_state(env)
         
-        if ee_displacement > 0.01 or is_gripper_cmd:
-            abs_action = np.zeros(4, np.float32)
-            abs_action[:3] = obs_new["observation"][0:3]
-            abs_action[3]  = action[3]
-            
-            imgs.append(frame); qposs.append(qpos)
-            qvels.append(qvel); acts.append(abs_action.copy())
+        # ACT: Store current qpos and the NEXT qpos as action
+        qposs.append(qpos)
+        qvels.append(qvel)
+        acts.append(qpos_next.copy())
             
         obs = obs_new
         if term or trunc: break
     
     if render:
-        # Give a small pause exactly when episode finishes
         cv2.waitKey(200)
+
+    # ── High-Fidelity Trimming: Remove standing frames ────
+    start_idx = 0
+    for i, v in enumerate(qvels):
+        if np.linalg.norm(v) > 0.005:  # motion detected
+            start_idx = max(0, i - 2)  # Leave 2 frames of buffer
+            break
+            
+    imgs['top'] = imgs['top'][start_idx:]
+    imgs['front'] = imgs['front'][start_idx:]
+    qposs = qposs[start_idx:]
+    qvels = qvels[start_idx:]
+    acts = acts[start_idx:]
 
     return bool(info.get("is_success", False)), imgs, qposs, qvels, acts
 
@@ -225,12 +266,17 @@ def save_episode(idx, out_dir, imgs, qposs, qvels, acts):
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, f"episode_{idx}.hdf5")
     with h5py.File(path, "w") as root:
-        root.attrs["sim"] = True; root.attrs["compress"] = False
+        root.attrs["sim"] = True
         og = root.create_group("observations")
         ig = og.create_group("images")
-        ig.create_dataset("top",
-            data=np.stack(imgs, 0).astype(np.uint8),
-            chunks=(1, IMG_H, IMG_W, 3))
+        
+        # Save both camera streams
+        for cam_name, frames in imgs.items():
+            ig.create_dataset(cam_name, 
+                data=np.stack(frames, 0).astype(np.uint8),
+                chunks=(1, IMG_H, IMG_W, 3),
+                compression='gzip')
+        
         og.create_dataset("qpos", data=np.stack(qposs, 0).astype(np.float32))
         og.create_dataset("qvel", data=np.stack(qvels, 0).astype(np.float32))
         root.create_dataset("action", data=np.stack(acts, 0).astype(np.float32))
@@ -247,7 +293,17 @@ def main():
     args = parser.parse_args()
 
     print(f"Target: {args.num_episodes} successful episodes → {args.output_dir}")
-    env  = gym.make("PandaPickAndPlace-v3", render_mode="rgb_array")
+    
+    # Configure Top-Down Camera as per ACT requirements and user preference
+    # High-resolution collection: increase max steps to allow for smoother trajectories
+    env = gym.make("PandaPickAndPlace-v3", render_mode="rgb_array", max_episode_steps=MAX_STEPS)
+    env.unwrapped.render_width  = 640
+    env.unwrapped.render_height = 480
+    env.unwrapped.render_target_position = np.array([0.1, 0.0, 0.1])
+    env.unwrapped.render_distance = 0.6
+    env.unwrapped.render_pitch    = -89.9
+    env.unwrapped.render_yaw      = 90
+    
     ctrl = ScriptedController()
     rng  = np.random.default_rng(0)
     saved = total = 0
@@ -257,12 +313,20 @@ def main():
         total += 1
         ok, imgs, qposs, qvels, acts = run_episode(env, ctrl, seed, render=args.render)
         if ok:
+            # Filter out 'Instant Success' episodes (spawn on goal)
+            if len(qposs) < 20: 
+                continue
+                
             save_episode(saved, args.output_dir, imgs, qposs, qvels, acts)
             saved += 1
-            print(f"  [✓] {total:4d} → ep_{saved-1:04d}  T={len(imgs):2d}  "
+            # Debugging feedback
+            print(f"  [✓] {total:4d} → ep_{saved-1:04d}  T={len(qposs):3d}  "
                   f"saved={saved}/{args.num_episodes}  rate={saved/total*100:.0f}%")
+            if saved == 1:
+                print(f"      DEBUG: First action (joint space): {acts[0]}")
+                print(f"      DEBUG: Images saved: {list(imgs.keys())} with {len(imgs['top'])} frames each")
         else:
-            if total % 20 == 0:
+            if total % 10 == 0:
                 print(f"  [·] {total:4d} attempts, {saved} saved  ({saved/total*100:.0f}%)")
 
     if args.render:

@@ -25,30 +25,58 @@ import gymnasium as gym
 import panda_gym  # noqa: F401
 import torchvision.transforms as transforms
 
-# ── Add the Shaka-Labs ACT repo to path ───────────────────────
-# Expects ACT/ in the same directory as this script.
+# ── Add dependencies to path ───────────────────────
 _here = os.path.dirname(os.path.abspath(__file__))
-_candidate = os.path.join(_here, "ACT")
+_act_candidate = os.path.join(_here, "ACT")
+_detr_candidate = os.path.join(_here, "scratch", "detr_local")
 
-if os.path.isdir(_candidate):
-    sys.path.insert(0, _candidate)
+if os.path.isdir(_act_candidate):
+    sys.path.insert(0, _act_candidate)
 else:
-    raise RuntimeError("Cannot find ACT/ directory. "
+    raise RuntimeError(f"Cannot find ACT/ directory at {_act_candidate}. "
                        "Ensure it is located in the same directory as evaluate_policy.py.")
+
+if os.path.isdir(_detr_candidate):
+    sys.path.insert(0, _detr_candidate)
+else:
+    print(f"Warning: Cannot find local DETR at {_detr_candidate}. Using installed version.")
 
 # ── constants ─────────────────────────────────────────────────
 IMG_H, IMG_W   = 480, 640
-MAX_STEPS      = 150
-DEVICE = "cuda" if torch.cuda.is_available() else \
-         ("mps"  if torch.backends.mps.is_available() else "cpu")
+MAX_STEPS      = 400
+# Force CPU for evaluation to ensure numerical stability and rule out MPS feature bugs
+DEVICE = "cpu"
 os.environ["DEVICE"] = DEVICE
+
 
 from training.policy import ACTPolicy  # noqa: E402
 from config.config import POLICY_CONFIG, TASK_CONFIG  # noqa: E402
 
 
-def resize(frame: np.ndarray) -> np.ndarray:
-    return cv2.resize(frame, (IMG_W, IMG_H), interpolation=cv2.INTER_LINEAR)
+def get_dual_frames(env):
+    """
+    Returns a dictionary of frames from two distinct viewpoints.
+    """
+    import pybullet as p
+    sim = env.unwrapped.sim
+    client = sim.physics_client
+    frames = {}
+    
+    # Cam 1: Top-Tilted
+    c1_target, c1_dist, c1_yaw, c1_pitch, c1_fov = [0.28, 0.0, 0.0], 1.0, 90, -60, 55
+    v1 = client.computeViewMatrixFromYawPitchRoll(c1_target, c1_dist, c1_yaw, c1_pitch, 0, 2)
+    p1 = client.computeProjectionMatrixFOV(c1_fov, float(IMG_W)/IMG_H, 0.1, 10.0)
+    (_, _, px1, _, _) = client.getCameraImage(IMG_W, IMG_H, v1, p1, renderer=p.ER_TINY_RENDERER)
+    frames['top'] = np.reshape(px1, (IMG_H, IMG_W, 4))[:, :, :3].astype(np.uint8)
+    
+    # Cam 2: Global-Isometric
+    c2_target, c2_dist, c2_yaw, c2_pitch, c2_fov = [0.22, 0.0, 0.1], 1.5, 135, -40, 45
+    v2 = client.computeViewMatrixFromYawPitchRoll(c2_target, c2_dist, c2_yaw, c2_pitch, 0, 2)
+    p2 = client.computeProjectionMatrixFOV(c2_fov, float(IMG_W)/IMG_H, 0.1, 10.0)
+    (_, _, px2, _, _) = client.getCameraImage(IMG_W, IMG_H, v2, p2, renderer=p.ER_TINY_RENDERER)
+    frames['front'] = np.reshape(px2, (IMG_H, IMG_W, 4))[:, :, :3].astype(np.uint8)
+    
+    return frames
 
 
 def get_robot_state(env):
@@ -79,9 +107,9 @@ def load_policy(ckpt_path: str, stats_path: str):
     policy_config = {**POLICY_CONFIG}
     policy_config.update({
         "state_dim":    8,
-        "action_dim":   4,
-        "camera_names": ["top"],
-        "num_queries":  50,  # Matches the padded sequence length
+        "action_dim":   8,
+        "camera_names": ["top", "front"],
+        "num_queries":  50,
         "device":       DEVICE,
     })
 
@@ -104,32 +132,57 @@ _normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                    std=[0.229, 0.224, 0.225])
 
 
-def preprocess_obs(frame: np.ndarray, qpos: np.ndarray, stats: dict):
+def preprocess_obs(frames: dict, qpos: np.ndarray, stats: dict):
     """
-    frame : (H, W, 3) uint8
-    qpos  : (8,)
-    Returns image_tensor (1,1,3,H,W) and qpos_tensor (1,8) on DEVICE.
+    frames : {'top': (H,W,3), 'front': (H,W,3)}
+    qpos   : (8,)
+    Returns image_tensor (1,2,3,H,W) and qpos_tensor (1,8) on DEVICE.
     """
-    # image → normalised tensor
-    img = torch.from_numpy(frame).float() / 255.0  # (H,W,3)
-    img = img.permute(2, 0, 1)                      # (3,H,W)
-    img = _normalize(img)
-    img = img.unsqueeze(0).unsqueeze(0)             # (1,1,3,H,W)
+    # Process both cameras in order
+    image_tensors = []
+    for cam_name in ["top", "front"]:
+        img = torch.from_numpy(frames[cam_name]).float() / 255.0
+        img = img.permute(2, 0, 1) # (3,H,W)
+
+        img = _normalize(img)
+        image_tensors.append(img)
+
+    
+    # Stack cameras: (2,3,H,W) -> (1,2,3,H,W)
+    img_stack = torch.stack(image_tensors).unsqueeze(0)
 
     # qpos → normalised
     q_mean = torch.from_numpy(stats["qpos_mean"]).float()
     q_std  = torch.from_numpy(stats["qpos_std"]).float()
     q = (torch.from_numpy(qpos).float() - q_mean) / q_std
-    q = q.unsqueeze(0)                              # (1,8)
+    q = q.unsqueeze(0) # (1,8)
 
-    return img.to(DEVICE), q.to(DEVICE)
+    return img_stack.to(DEVICE), q.to(DEVICE)
 
 
 def unnorm_action(action_norm: np.ndarray, stats: dict) -> np.ndarray:
-    """Un-normalise a (K,4) chunk of actions."""
+    """Un-normalise a (K,8) chunk of actions."""
     mean = stats["action_mean"]
     std  = stats["action_std"]
     return action_norm * std + mean
+
+
+def qpos_to_env_action(qpos: np.ndarray, robot):
+    """
+    Maps absolute joint positions (radians) to the [-1, 1] range expected by 
+    the panda-gym JointControl mode.
+    """
+    # Standard Panda joint limits (7 joints + 1 gripper)
+    # Joints: -2.8973 to 2.8973, etc.
+    # Gripper: 0.0 to 0.08 (mapped to normalized 0→1 in our data)
+    # Joints mapping relaxed to match panda-gym physical limits observed in diagnosis
+    low = np.array([-2.8973, -1.7628, -2.8973, -3.1416, -2.8973, -0.0175, -2.8973, 0.0], dtype=np.float32)
+    high = np.array([2.8973, 1.7628, 2.8973, -0.0698, 2.8973, 3.8224, 2.8973, 1.0], dtype=np.float32)
+
+    
+    # Scale qpos (absolute) to [-1, 1]
+    action = 2 * (qpos - low) / (high - low) - 1
+    return np.clip(action, -1.0, 1.0)
 
 
 # ── Evaluation loop ───────────────────────────────────────────
@@ -138,28 +191,30 @@ def evaluate(policy, stats, env, num_episodes: int, chunk_size: int = 50, render
 
     for ep_idx in range(num_episodes):
         obs, _ = env.reset(seed=ep_idx * 7919)
+        robot = env.unwrapped.robot
         ep_success = False
 
         # buffer to hold all predictions (max queries = chunk_size)
-        all_time_actions = np.zeros([MAX_STEPS, MAX_STEPS + chunk_size, 4])
+        all_time_actions = np.zeros([MAX_STEPS, MAX_STEPS + chunk_size, 8])
         all_time_actions_mask = np.zeros([MAX_STEPS, MAX_STEPS + chunk_size], dtype=bool)
 
         for step in range(MAX_STEPS):
-            frame        = resize(env.render())
+            frames       = get_dual_frames(env)
             qpos, _qvel  = get_robot_state(env)
 
             if render:
-                cv2.imshow("Evaluation: ACT Policy (Press Q to quit)", cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                # Show top-down Action view
+                cv2.imshow("Evaluation: ACT Policy (Press Q to quit)", cv2.cvtColor(frames['top'], cv2.COLOR_RGB2BGR))
                 if cv2.waitKey(50) & 0xFF == ord('q'):
                     break
 
             # ── query policy at EVERY step ──────────────
             with torch.inference_mode():
-                img_t, q_t = preprocess_obs(frame, qpos, stats)
-                a_hat = policy(q_t, img_t)              # (1, chunk_size, 4)
-                a_hat = a_hat.squeeze(0).cpu().numpy()  # (chunk_size, 4)
+                img_t, q_t = preprocess_obs(frames, qpos, stats)
+                a_hat = policy(q_t, img_t)              # (1, chunk_size, 8)
+                a_hat = a_hat.squeeze(0).cpu().numpy()  # (chunk_size, 8)
                 a_hat = unnorm_action(a_hat, stats)
-            
+
             # Store all predicted actions inside the tracking buffer
             all_time_actions[step, step:step+chunk_size] = a_hat
             all_time_actions_mask[step, step:step+chunk_size] = True
@@ -170,16 +225,17 @@ def evaluate(policy, stats, env, num_episodes: int, chunk_size: int = 50, render
             # Temporal ensembling exponential weighting
             exp_weights = np.exp(-0.25 * np.arange(len(actions_for_this_step))[::-1])
             exp_weights = exp_weights / exp_weights.sum()
-            agg_action  = np.sum(actions_for_this_step * exp_weights[:, None], axis=0)
+            agg_qpos    = np.sum(actions_for_this_step * exp_weights[:, None], axis=0)
             
-            ee = obs["observation"][0:3]
-            cmd = np.zeros(4, np.float32)
-            cmd[0] = (agg_action[0] - ee[0]) * 20.0
-            cmd[1] = (agg_action[1] - ee[1]) * 20.0
-            cmd[2] = (agg_action[2] - ee[2]) * 20.0
-            cmd[3] = agg_action[3]
-            
-            action = np.clip(cmd, -1.0, 1.0)
+            # Map absolute qpos to the environment's [-1, 1] joint action space
+            action = qpos_to_env_action(agg_qpos, robot)
+
+            # Binary Gripper Thresholding: Prevent "soft grasps" by forcing firm open/close signals
+            if agg_qpos[7] < 0.5:
+                action[7] = -1.0 # Force full close
+            else:
+                action[7] = 1.0  # Force full open
+
 
             obs, _r, terminated, truncated, info = env.step(action)
 
@@ -215,7 +271,7 @@ def main():
     policy, stats = load_policy(args.ckpt_path, args.stats_path)
     print("Policy loaded successfully.\n")
 
-    env = gym.make("PandaPickAndPlace-v3", render_mode="rgb_array", max_episode_steps=150)
+    env = gym.make("PandaPickAndPlace-v3", render_mode="rgb_array", max_episode_steps=MAX_STEPS, control_type="joints")
 
     print(f"Evaluating for {args.num_episodes} episodes …")
     success_arr, len_arr = evaluate(

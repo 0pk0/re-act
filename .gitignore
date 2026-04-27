@@ -1,0 +1,25 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# OS junk
+.DS_Store
+
+# Virtual Environments
+venv/
+env/
+.env
+
+# ACT Data and Checkpoints (Large Files)
+data/
+checkpoints/
+*.ckpt
+*.h5
+*.hdf5
+*.pkl
+
+# Evaluation outputs
+*.mp4
+*.png
+!training_graphs/*.png

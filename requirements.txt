@@ -1,0 +1,32 @@
+# ACT Pick-and-Place Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core ML/DL
+torch>=2.0.0
+torchvision>=0.15.0
+torchaudio>=2.0.0
+
+# Robotics & Simulation
+panda-gym==3.0.7
+gymnasium>=0.29.0
+pybullet>=3.1.0
+
+# Data & Utilities
+numpy>=1.24.0
+h5py>=3.8.0
+opencv-python>=4.7.0
+einops>=0.7.0
+tqdm>=4.65.0
+matplotlib>=3.7.0
+scipy>=1.10.0
+
+# Optional: For Colab support
+# google-colab>=1.0.0
+
+# Note on PyTorch:
+# - M1/M2/M3 Mac users: torch will automatically use MPS backend
+# - NVIDIA GPU users: ensure CUDA 11.8+ is installed
+# - CPU-only users: the above torch installation works but is slow
+
+# DETR (required by ACT)
+# Install separately: pip install git+https://github.com/Shaka-Labs/detr.git

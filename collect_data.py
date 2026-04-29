@@ -1,48 +1,5 @@
 """
-collect_data.py  —  ACT Pick-and-Place Data Collection
-========================================================
-Fixes applied vs previous version
-──────────────────────────────────
-BUG 1 FIXED  Action representation: now stores the raw 4-dim displacement
-             action sent to env.step() — exactly what the paper does.
-             Previous version stored obs_new["observation"][0:3] (EE
-             position AFTER the step), which is an absolute Cartesian
-             coordinate, not a displacement. That made the action space
-             inconsistent with what the evaluator expected.
-
-BUG 2 FIXED  Frame dropping removed: every timestep is recorded, always,
-             no filtering by ee_displacement or is_gripper_cmd. The DETR
-             decoder's action queries map to fixed temporal indices; skipping
-             frames destroys that mapping across episodes.
-
-BUG 3 FIXED  Episode length is now fixed at MAX_STEPS by padding with the
-             final action when the episode ends early. Every HDF5 file is
-             exactly (MAX_STEPS, ...) — required by EpisodicDataset which
-             indexes timesteps by position, not content.
-
-BUG 4 FIXED  Camera setup: replaced the single default top-down distant
-             panda-gym camera with THREE virtual cameras rendered via
-             PyBullet's computeViewMatrix / computeProjectionMatrix:
-               • top   — wide overhead, sees full workspace
-               • front — eye-level looking at the arm from the front
-               • side  — 45-degree angle from the robot's right
-             The paper uses 4 cameras for full 3D coverage. Three cameras
-             from PyBullet gives meaningful multi-view visual context that
-             is feasible in panda-gym without a custom MuJoCo env.
-             The Shaka-Labs training pipeline accepts any list of camera
-             names as long as collect and train use the same list.
-
-BUG 5 FIXED  qpos gripper encoding: now stores raw fingers_width in metres
-             (0..0.08) as joint 8, NOT normalised to 0..1. Normalisation
-             is computed from the data at training time via get_norm_stats.
-             Normalising here before stats are known corrupts the scale.
-
-BUG 6 FIXED  Episode success gate: episodes are only saved when the
-             scripted controller reaches phase 7 (task truly complete),
-             not just when gym reports is_success. This prevents saving
-             episodes where the cube happens to pass through the goal
-             zone but the grasp never happened.
-
+Data Collection Script
 HDF5 schema (unchanged names, fixed shapes)
 ────────────────────────────────────────────
   /observations/images/top     (MAX_STEPS, IMG_H, IMG_W, 3)  uint8

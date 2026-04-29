@@ -1,6 +1,5 @@
 """
-Phase 4: Evaluate Trained ACT Policy on PandaPickAndPlace-v3
-============================================================
+
 Usage:
     conda run -n act_env2 python evaluate_policy.py \
         --ckpt-path checkpoints/sim_pick_and_place/policy_last.ckpt \

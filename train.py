@@ -1,40 +1,5 @@
 """
-train.py  —  Local ACT Training (M1 Mac · NVIDIA GPU · CPU)
-=============================================================
-Replaces the Colab notebook entirely.
-Runs on any machine — picks the best available device automatically:
-  • Apple Silicon M1/M2/M3  →  device="mps"
-  • NVIDIA GPU               →  device="cuda"
-  • CPU fallback             →  device="cpu"
-
-Design decisions
-────────────────
-• Single file, no config.py dependency. Everything is configured via
-  argparse flags with sensible defaults. Override any flag on the command
-  line.
-• Normalization stats are computed from the training split ONLY (not val),
-  stored inside the checkpoint, and re-loaded at eval time. No separate
-  dataset_stats.pkl needed.
-• Saves TWO checkpoints:
-    policy_best.ckpt  — lowest validation loss (use this for evaluation)
-    policy_last.ckpt  — final epoch (for resuming)
-• Gradient clipping (norm 1.0) — prevents exploding gradients on MPS.
-• Mixed precision (torch.cuda.amp) on CUDA only; MPS and CPU run in fp32.
-• Progress bars via tqdm (pip install tqdm).
-• Loss curves saved as PNG when matplotlib is available.
-
-Architecture note — action_dim vs state_dim
-────────────────────────────────────────────
-The Shaka-Labs DETR patch in the notebook hardcoded action_dim=4 and
-state_dim=8 as separate values, which caused the CVAE encoder to receive
-8-dim joint state but predict 4-dim Cartesian actions — two different
-physical spaces. This train.py sets BOTH to the SAME value (8 by default,
-matching the 7 arm joints + gripper). The scripted controller's 4-dim
-displacement action is what gets EXECUTED; but what is STORED as the label
-in collect_data.py is also 4-dim (the raw displacement). So action_dim=4
-and state_dim=8 is actually correct — they are different quantities. The
-critical constraint is that action_dim here matches /action shape in HDF5.
-Both values are configurable via --action-dim and --state-dim.
+Local ACT Training (M1 Mac · NVIDIA GPU · CPU)
 
 Usage
 ─────
